@@ -9,9 +9,10 @@ use std::{
 
 use anyhow::{Context, Result};
 use gpui::{
-    AtlasTextureId, DevicePixels, GpuSpecs, MonochromeSprite, PaintSurface, PaintedPath, PathCurve,
-    PathPaint, PathTile, PlatformAtlas, PolychromeSprite, PrimitiveBatch, Quad, Scene, Shadow,
-    Size, SubpixelSprite, Underline, WindowBackgroundAppearance, quad_depth, quad_depth_scale,
+    AtlasTextureId, DevicePixels, GpuSpecs, MonochromeSprite, PaintShader, PaintSurface,
+    PaintedPath, PathCurve, PathPaint, PathTile, PlatformAtlas, PolychromeSprite, PrimitiveBatch,
+    Quad, Scene, Shadow, Size, SubpixelSprite, Underline, WindowBackgroundAppearance, quad_depth,
+    quad_depth_scale,
 };
 use gpui_util::ResultExt;
 #[cfg(feature = "test-support")]
@@ -62,6 +63,8 @@ use windows::{
     },
     core::{HSTRING, Interface},
 };
+
+mod custom_shaders;
 
 use crate::FontRenderingParams;
 use crate::directx_atlas::DirectXAtlas;
@@ -128,6 +131,7 @@ struct DirectXRenderPipelines {
     mono_sprites: PipelineState<MonochromeSprite>,
     subpixel_sprites: PipelineState<SubpixelSprite>,
     poly_sprites: PipelineState<PolychromeSprite>,
+    custom_shaders: custom_shaders::CustomShaders,
 }
 
 struct DirectXGlobalElements {
@@ -486,6 +490,7 @@ impl D3D11Renderer {
                 PrimitiveBatch::PolychromeSprites { texture_id, range } => {
                     self.draw_polychrome_sprites(texture_id, range.start, range.len())
                 }
+                PrimitiveBatch::Shaders(range) => self.draw_custom_shaders(&scene.shaders[range]),
                 PrimitiveBatch::Surfaces(range) => self.draw_surfaces(&scene.surfaces[range]),
                 // Native views are only composited on macOS.
                 PrimitiveBatch::NativeViews(_) => Ok(()),
@@ -900,6 +905,19 @@ impl D3D11Renderer {
         )
     }
 
+    fn draw_custom_shaders(&mut self, primitives: &[PaintShader]) -> Result<()> {
+        let devices = self.devices.as_ref().context("devices missing")?;
+        self.pipelines
+            .custom_shaders
+            .prepare(&devices.device, primitives);
+        self.pipelines.custom_shaders.draw(
+            &devices.device,
+            &devices.device_context,
+            primitives,
+            [self.width as f32, self.height as f32],
+        )
+    }
+
     fn draw_surfaces(&mut self, surfaces: &[PaintSurface]) -> Result<()> {
         if surfaces.is_empty() {
             return Ok(());
@@ -1063,6 +1081,7 @@ impl DirectXRenderPipelines {
             create_blend_state(device)?,
         )?;
         let opaque_quad_pipeline = OpaqueQuadPipeline::new(device)?;
+        let custom_shaders = custom_shaders::CustomShaders::new(device)?;
 
         Ok(Self {
             shadow_pipeline,
@@ -1075,6 +1094,7 @@ impl DirectXRenderPipelines {
             mono_sprites,
             subpixel_sprites,
             poly_sprites,
+            custom_shaders,
         })
     }
 }

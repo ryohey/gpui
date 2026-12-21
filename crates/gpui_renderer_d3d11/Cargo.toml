@@ -25,9 +25,11 @@ gpui_util.workspace = true
 image = { workspace = true, optional = true }
 itertools.workspace = true
 log.workspace = true
+naga = { workspace = true, features = ["hlsl-out"] }
 parking_lot.workspace = true
 windows = { workspace = true, features = [
     "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D_Fxc",
     "Win32_Graphics_Direct3D11",
     "Win32_Graphics_DirectComposition",
     "Win32_Graphics_Dxgi_Common",

@@ -2,9 +2,12 @@ use crate::metal_atlas::MetalAtlas;
 use anyhow::{Context as _, Result};
 use block2::RcBlock;
 use gpui::{
-    AtlasTextureId, Bounds, ContentMask, DevicePixels, PaintSurface, PaintedPath, PrimitiveBatch,
-    ScaledPixels, Scene, Size, quad_depth, quad_depth_scale, size,
+    AtlasTextureId, Bounds, CUSTOM_SHADER_FRAGMENT_ENTRY, CUSTOM_SHADER_VERTEX_ENTRY, ContentMask,
+    CustomShaderGlobals, CustomShaderId, DevicePixels, ErasedCustomShader, PaintSurface,
+    PaintedPath, PrimitiveBatch, ScaledPixels, Scene, Size, quad_depth, quad_depth_scale, size,
+    validate_custom_shader,
 };
+use gpui_util::collections::FxHashMap;
 #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
 use image::RgbaImage;
 use objc2::{Message, rc::Retained, runtime::ProtocolObject};
@@ -140,6 +143,10 @@ pub struct MetalRenderer {
     depth_write_state: Retained<ProtocolObject<dyn MTLDepthStencilState>>,
     depth_test_state: Retained<ProtocolObject<dyn MTLDepthStencilState>>,
     depth_texture: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
+    /// Compiled custom shaders, built the first time a scene draws them.
+    /// `None` marks a shader that failed to compile, so it isn't retried.
+    custom_shader_pipeline_states:
+        FxHashMap<CustomShaderId, Option<Retained<ProtocolObject<dyn MTLRenderPipelineState>>>>,
     instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>,
     sprite_atlas: Arc<MetalAtlas>,
     core_video_texture_cache: CFRetained<CVMetalTextureCache>,
@@ -407,6 +414,7 @@ impl MetalRenderer {
             depth_write_state,
             depth_test_state,
             depth_texture: None,
+            custom_shader_pipeline_states: FxHashMap::default(),
             instance_buffer_pool,
             sprite_atlas,
             core_video_texture_cache,
@@ -514,6 +522,7 @@ impl MetalRenderer {
         texture: &ProtocolObject<dyn MTLTexture>,
         viewport_size: Size<DevicePixels>,
     ) -> Result<Retained<ProtocolObject<dyn MTLCommandBuffer>>> {
+        self.prepare_custom_shaders(scene);
         let mut writer = InstanceBufferWriter::new(
             &self.device,
             &self.instance_buffer_pool,
@@ -821,6 +830,13 @@ impl MetalRenderer {
                 PrimitiveBatch::NativeViews(range) => {
                     self.draw_native_views(range, instance_bindings, &command_encoder)
                 }
+                PrimitiveBatch::Shaders(range) => self.draw_custom_shaders(
+                    scene,
+                    range,
+                    instance_bindings,
+                    viewport_size,
+                    &command_encoder,
+                ),
                 PrimitiveBatch::SubpixelSprites { .. } => unreachable!(),
             }
         }
@@ -861,6 +877,100 @@ impl MetalRenderer {
             .context("allocating depth texture")?;
         self.depth_texture = Some(depth_texture.clone());
         Ok(depth_texture)
+    }
+
+    /// Compiles the custom shaders the scene draws for the first time.
+    fn prepare_custom_shaders(&mut self, scene: &Scene) {
+        for primitive in &scene.shaders {
+            let id = primitive.shader.id();
+            if self.custom_shader_pipeline_states.contains_key(&id) {
+                continue;
+            }
+            let pipeline_state =
+                build_custom_shader_pipeline_state(&self.device, &primitive.shader)
+                    .inspect_err(|error| log::error!("{error:#}"))
+                    .ok();
+            self.custom_shader_pipeline_states
+                .insert(id, pipeline_state);
+        }
+    }
+
+    fn draw_custom_shaders(
+        &self,
+        scene: &Scene,
+        range: Range<usize>,
+        instance_bindings: &InstanceBindings,
+        viewport_size: Size<DevicePixels>,
+        command_encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
+    ) {
+        let globals = CustomShaderGlobals {
+            viewport_size: [
+                i32::from(viewport_size.width) as f32,
+                i32::from(viewport_size.height) as f32,
+            ],
+            // The pipelines blend straight alpha.
+            premultiplied_alpha: 0,
+            ..Default::default()
+        };
+        for index in range {
+            let primitive = &scene.shaders[index];
+            let Some(Some(pipeline_state)) = self
+                .custom_shader_pipeline_states
+                .get(&primitive.shader.id())
+            else {
+                continue;
+            };
+            let Some(instances) = instance_bindings.custom_shaders.get(index) else {
+                continue;
+            };
+            // The byte length of the one runtime-sized array the shader reads.
+            let sizes = [primitive.instances.len() as u32];
+            command_encoder.setRenderPipelineState(pipeline_state);
+            // SAFETY: Metal copies the globals, which match `CustomShaderGlobals`, and the
+            // sizes, which Naga's bounds checks read; the instance range was written with
+            // the shader's stride. The slots match the binding map the shader was
+            // translated with. Metal retains the buffer, and
+            // writer.finish publishes its writes.
+            unsafe {
+                command_encoder.setVertexBytes_length_atIndex(
+                    ptr::NonNull::from(&globals).cast(),
+                    mem::size_of_val(&globals),
+                    CUSTOM_SHADER_GLOBALS_SLOT as usize,
+                );
+                command_encoder.setFragmentBytes_length_atIndex(
+                    ptr::NonNull::from(&globals).cast(),
+                    mem::size_of_val(&globals),
+                    CUSTOM_SHADER_GLOBALS_SLOT as usize,
+                );
+                command_encoder.setVertexBytes_length_atIndex(
+                    ptr::NonNull::from(&sizes).cast(),
+                    mem::size_of_val(&sizes),
+                    CUSTOM_SHADER_SIZES_SLOT as usize,
+                );
+                command_encoder.setFragmentBytes_length_atIndex(
+                    ptr::NonNull::from(&sizes).cast(),
+                    mem::size_of_val(&sizes),
+                    CUSTOM_SHADER_SIZES_SLOT as usize,
+                );
+                command_encoder.setVertexBuffer_offset_atIndex(
+                    Some(&instances.buffer),
+                    instances.offset,
+                    CUSTOM_SHADER_INSTANCES_SLOT as usize,
+                );
+                command_encoder.setFragmentBuffer_offset_atIndex(
+                    Some(&instances.buffer),
+                    instances.offset,
+                    CUSTOM_SHADER_INSTANCES_SLOT as usize,
+                );
+                command_encoder.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
+                    MTLPrimitiveType::TriangleStrip,
+                    0,
+                    4,
+                    primitive.instance_count(),
+                    0,
+                );
+            }
+        }
     }
 
     fn draw_opaque_quads(
@@ -1394,6 +1504,104 @@ fn build_pipeline_state(
         .with_context(|| format!("creating {label} render pipeline"))
 }
 
+/// The buffer slots custom shaders read their globals and instances from.
+/// GPUI's own shaders use slots 0 to 5, and the viewport size bound at slot 0
+/// stays bound for the batches after a custom shader.
+const CUSTOM_SHADER_GLOBALS_SLOT: u8 = 6;
+const CUSTOM_SHADER_INSTANCES_SLOT: u8 = 7;
+/// Naga's bounds checks read the instance buffer's length from here.
+const CUSTOM_SHADER_SIZES_SLOT: u8 = 8;
+
+/// Translates a custom shader's WGSL module to the Metal Shading Language.
+/// Returns the source and the names of its vertex and fragment functions.
+fn translate_custom_shader(shader: &ErasedCustomShader) -> Result<(String, String, String)> {
+    use naga::back::msl;
+
+    let (module, info) = validate_custom_shader(shader)?;
+    let resources = msl::EntryPointResources {
+        resources: [
+            (
+                naga::ResourceBinding {
+                    group: 0,
+                    binding: 0,
+                },
+                msl::BindTarget {
+                    buffer: Some(CUSTOM_SHADER_GLOBALS_SLOT),
+                    ..Default::default()
+                },
+            ),
+            (
+                naga::ResourceBinding {
+                    group: 1,
+                    binding: 0,
+                },
+                msl::BindTarget {
+                    buffer: Some(CUSTOM_SHADER_INSTANCES_SLOT),
+                    ..Default::default()
+                },
+            ),
+        ]
+        .into_iter()
+        .collect(),
+        immediates_buffer: None,
+        sizes_buffer: Some(CUSTOM_SHADER_SIZES_SLOT),
+    };
+    let options = msl::Options {
+        lang_version: (2, 0),
+        per_entry_point_map: [CUSTOM_SHADER_VERTEX_ENTRY, CUSTOM_SHADER_FRAGMENT_ENTRY]
+            .into_iter()
+            .map(|name| (name.to_string(), resources.clone()))
+            .collect(),
+        fake_missing_bindings: false,
+        zero_initialize_workgroup_memory: false,
+        ..Default::default()
+    };
+    let pipeline_options = msl::PipelineOptions {
+        entry_point: None,
+        allow_and_force_point_size: false,
+        vertex_pulling_transform: false,
+        vertex_buffer_mappings: Vec::new(),
+        binding_array_length_map: Default::default(),
+    };
+    let (source, translation) = msl::write_string(&module, &info, &options, &pipeline_options)
+        .with_context(|| format!("translating custom shader {:?} to MSL", shader.label()))?;
+    let entry_point_name = |name: &str| -> Result<String> {
+        let index = module
+            .entry_points
+            .iter()
+            .position(|entry_point| entry_point.name == name)
+            .with_context(|| format!("custom shader has no {name} entry point"))?;
+        translation.entry_point_names[index]
+            .clone()
+            .with_context(|| format!("translating custom shader entry point {name}"))
+    };
+    let vertex = entry_point_name(CUSTOM_SHADER_VERTEX_ENTRY)?;
+    let fragment = entry_point_name(CUSTOM_SHADER_FRAGMENT_ENTRY)?;
+    Ok((source, vertex, fragment))
+}
+
+fn build_custom_shader_pipeline_state(
+    device: &ProtocolObject<dyn MTLDevice>,
+    shader: &ErasedCustomShader,
+) -> Result<Retained<ProtocolObject<dyn MTLRenderPipelineState>>> {
+    let (source, vertex, fragment) = translate_custom_shader(shader)?;
+    let library = device
+        .newLibraryWithSource_options_error(
+            &NSString::from_str(&source),
+            Some(&objc2_metal::MTLCompileOptions::new()),
+        )
+        .with_context(|| format!("compiling custom shader {:?}", shader.label()))?;
+    build_pipeline_state(
+        device,
+        &library,
+        &format!("custom_shader_{}", shader.label()),
+        &vertex,
+        &fragment,
+        MTLPixelFormat::BGRA8Unorm,
+        true,
+    )
+}
+
 fn build_depth_stencil_state(
     device: &ProtocolObject<dyn MTLDevice>,
     write_depth: bool,
@@ -1423,6 +1631,8 @@ struct InstanceBindings {
     polychrome_sprites: InstanceBinding,
     surfaces: InstanceBinding,
     native_views: InstanceBinding,
+    /// Per entry of `scene.shaders`.
+    custom_shaders: Vec<InstanceBinding>,
 }
 
 fn write_instances(scene: &Scene, writer: &mut InstanceBufferWriter) -> Result<InstanceBindings> {
@@ -1451,6 +1661,11 @@ fn write_instances(scene: &Scene, writer: &mut InstanceBufferWriter) -> Result<I
                 content_mask: native_view.content_mask,
             }
         }))?,
+        custom_shaders: scene
+            .shaders
+            .iter()
+            .map(|primitive| writer.write(&primitive.instances[..]))
+            .collect::<Result<_>>()?,
     })
 }
 
@@ -1778,6 +1993,74 @@ mod tests {
 
         assert_eq!(renderer.take_gpu_stats()?.frame_times.len(), 3);
         assert!(renderer.take_gpu_stats()?.frame_times.is_empty());
+        Ok(())
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+    struct OutlinedData {
+        fill: [f32; 4],
+        border: [f32; 4],
+        border_width: f32,
+        pad: [f32; 3],
+    }
+
+    #[test]
+    fn headless_renderer_draws_custom_shaders() -> Result<()> {
+        use gpui::PlatformHeadlessRenderer as _;
+
+        let shader = gpui::CustomShader::<OutlinedData>::new(
+            "outlined",
+            r#"
+struct InstanceData {
+    fill: vec4<f32>,
+    border: vec4<f32>,
+    border_width: f32,
+}
+
+fn shade(input: ShaderInput, data: InstanceData) -> vec4<f32> {
+    let border = data.border_width * input.scale_factor;
+    let inside = all(input.position >= vec2<f32>(border))
+        && all(input.position < input.size - vec2<f32>(border));
+    return select(data.border, data.fill, inside);
+}
+"#,
+        );
+        let data = OutlinedData {
+            fill: [1.0, 0.0, 0.0, 1.0],
+            border: [0.0, 0.0, 1.0, 1.0],
+            border_width: 2.0,
+            pad: [0.0; 3],
+        };
+        let bounds = |x: f32, width: f32| Bounds {
+            origin: Point::new(ScaledPixels(x), ScaledPixels(0.0)),
+            size: size(ScaledPixels(width), ScaledPixels(16.0)),
+        };
+        let mut scene = Scene::default();
+        scene.insert_primitive(
+            gpui::PaintShader::new(
+                &shader,
+                [(bounds(0.0, 16.0), data), (bounds(48.0, 32.0), data)],
+                ContentMask {
+                    bounds: bounds(0.0, 56.0),
+                },
+                1.0,
+                1.0,
+            )
+            .context("instances are visible")?,
+        );
+        scene.finish();
+
+        let mut renderer = MetalHeadlessRenderer::new()?;
+        let image =
+            renderer.render_scene_to_image(&scene, size(DevicePixels(64), DevicePixels(16)))?;
+        let pixel = |x: u32| image.get_pixel(x, 8).0;
+        assert_eq!(pixel(0), [0, 0, 255, 255]);
+        assert_eq!(pixel(8), [255, 0, 0, 255]);
+        assert_eq!(pixel(15), [0, 0, 255, 255]);
+        assert_eq!(pixel(52), [255, 0, 0, 255]);
+        // Clipped by the content mask.
+        assert_eq!(pixel(60), [0, 0, 0, 255]);
         Ok(())
     }
 

@@ -42,6 +42,7 @@ image.workspace = true
 libc.workspace = true
 log.workspace = true
 mach2.workspace = true
+naga = { workspace = true, features = ["msl-out"] }
 objc2.workspace = true
 objc2-core-foundation = { workspace = true, features = ["std", "CFData", "CFDictionary", "CFString", "CFNumber", "CFBase", "CFCGTypes"] }
 objc2-core-graphics = { workspace = true, features = ["CGColorSpace"] }
@@ -85,3 +86,4 @@ serde_json.workspace = true
 [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dev-dependencies]
 gpui = { path = "../../crates/gpui", default-features = false , package = "gpui", features = ["test-support"] }
 objc2-core-video = { workspace = true, features = ["CVBase"] }
+bytemuck.workspace = true

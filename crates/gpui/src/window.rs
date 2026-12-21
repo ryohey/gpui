@@ -5481,6 +5481,36 @@ impl Window {
         )
     }
 
+    /// Paints instances of a [`crate::CustomShader`]: one rectangle per
+    /// instance, colored by the shader's `shade` function from the
+    /// instance's data. Instances are clipped to the current content mask,
+    /// and those entirely outside it are skipped.
+    ///
+    /// All instances of one call are drawn together, in the order given, at
+    /// the current position in the stacking order.
+    ///
+    /// This method should only be called as part of the paint phase of element drawing.
+    pub fn paint_shader<T: bytemuck::NoUninit>(
+        &mut self,
+        shader: &crate::CustomShader<T>,
+        instances: impl IntoIterator<Item = (Bounds<Pixels>, T)>,
+    ) {
+        self.invalidator.debug_assert_paint();
+
+        let primitive = crate::PaintShader::new(
+            shader,
+            instances
+                .into_iter()
+                .map(|(bounds, data)| (self.snap_bounds(bounds), data)),
+            self.snapped_content_mask(),
+            self.scale_factor(),
+            self.element_opacity(),
+        );
+        if let Some(primitive) = primitive {
+            self.next_frame.scene.insert_primitive(primitive);
+        }
+    }
+
     /// Paint one or more quads into the scene for the next frame at the current stacking context.
     /// Quads are colored rectangular regions with an optional background, border, and corner radius.
     /// see [`fill`], [`outline`], and [`quad`] to construct this type.

@@ -42,6 +42,8 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Added
 
+- gpui: Add `CustomShader` and `Window::paint_shader` to draw instanced rectangles with a WGSL fragment function. wgpu (Linux, WebGPU) compiles the WGSL directly; Metal and Direct3D 11 translate it with Naga. Adapters without storage buffers (WebGL) skip custom shaders.
+
 ### Changed
 
 ### Fixed

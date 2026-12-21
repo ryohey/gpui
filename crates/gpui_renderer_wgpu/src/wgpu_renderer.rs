@@ -2,8 +2,9 @@ use crate::{CompositorGpuHint, DeviceErrorState, WgpuAtlas, WgpuContext};
 use anyhow::{Context as _, Result};
 use bytemuck::{Pod, Zeroable};
 use gpui::{
-    AtlasTextureId, Bounds, DevicePixels, GpuSpecs, PaintedPath, PrimitiveBatch, ScaledPixels,
-    Scene, Size, get_gamma_correction_ratios, quad_depth, quad_depth_scale,
+    AtlasTextureId, Bounds, CUSTOM_SHADER_FRAGMENT_ENTRY, CUSTOM_SHADER_VERTEX_ENTRY,
+    CustomShaderId, DevicePixels, GpuSpecs, PaintedPath, PrimitiveBatch, ScaledPixels, Scene, Size,
+    get_gamma_correction_ratios, quad_depth, quad_depth_scale, validate_custom_shader,
 };
 use gpui_util::collections::FxHashMap;
 use log::warn;
@@ -134,6 +135,11 @@ struct WgpuPipelines {
     #[allow(dead_code)]
     surfaces: wgpu::RenderPipeline,
     premultiplied_alpha: bool,
+    /// The target format and blend state custom shader pipelines are built with.
+    color_target: wgpu::ColorTargetState,
+    /// Compiled custom shaders, built the first time a scene draws them.
+    /// `None` marks a shader that failed to compile, so it isn't retried.
+    custom_shaders: FxHashMap<CustomShaderId, Option<wgpu::RenderPipeline>>,
 }
 
 /// One frame allocation of instance data, ready to bind.
@@ -168,6 +174,9 @@ struct InstanceBindings {
     monochrome_sprites: InstanceBinding,
     subpixel_sprites: InstanceBinding,
     polychrome_sprites: InstanceBinding,
+    /// Per entry of `scene.shaders`; `None` when instance data is in a texture,
+    /// which custom shaders don't read.
+    custom_shaders: Vec<Option<InstanceBinding>>,
 }
 
 struct WgpuBindGroupLayouts {
@@ -978,7 +987,7 @@ impl WgpuRendererCore {
             &layouts.surfaces,
             None,
             wgpu::PrimitiveTopology::TriangleStrip,
-            &[Some(color_target)],
+            &[Some(color_target.clone())],
             false,
             &shader_module,
         );
@@ -994,6 +1003,91 @@ impl WgpuRendererCore {
             poly_sprites,
             surfaces,
             premultiplied_alpha,
+            color_target,
+            custom_shaders: FxHashMap::default(),
+        }
+    }
+
+    /// Compiles a custom shader's pipeline, logging why if it can't.
+    fn create_custom_shader_pipeline(
+        device: &wgpu::Device,
+        layouts: &WgpuBindGroupLayouts,
+        color_target: &wgpu::ColorTargetState,
+        shader: &gpui::ErasedCustomShader,
+    ) -> Option<wgpu::RenderPipeline> {
+        if let Err(error) = validate_custom_shader(shader) {
+            log::error!("{error:#}");
+            return None;
+        }
+        let label = format!("custom_shader_{}", shader.label());
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some(&label),
+            source: wgpu::ShaderSource::Wgsl(shader.wgsl_module().into()),
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some(&format!("{label}_layout")),
+            bind_group_layouts: &[Some(&layouts.globals), Some(&layouts.instances)],
+            immediate_size: 0,
+        });
+        Some(
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(&label),
+                layout: Some(&layout),
+                vertex: wgpu::VertexState {
+                    module: &module,
+                    entry_point: Some(CUSTOM_SHADER_VERTEX_ENTRY),
+                    buffers: &[],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some(CUSTOM_SHADER_FRAGMENT_ENTRY),
+                    targets: &[Some(color_target.clone())],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleStrip,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(false),
+                    depth_compare: Some(wgpu::CompareFunction::Greater),
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            }),
+        )
+    }
+
+    /// Compiles the custom shaders the scene draws for the first time.
+    fn prepare_custom_shaders(&mut self, scene: &Scene) {
+        if scene.shaders.is_empty() {
+            return;
+        }
+        if self.uses_texture_instance_data {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| {
+                log::warn!("custom shaders need storage buffers, which this adapter lacks")
+            });
+            return;
+        }
+        let resources = &mut self.resources;
+        for primitive in &scene.shaders {
+            let id = primitive.shader.id();
+            if resources.pipelines.custom_shaders.contains_key(&id) {
+                continue;
+            }
+            let pipeline = Self::create_custom_shader_pipeline(
+                &resources.device,
+                &resources.bind_group_layouts,
+                &resources.pipelines.color_target,
+                &primitive.shader,
+            );
+            resources.pipelines.custom_shaders.insert(id, pipeline);
         }
     }
 }
@@ -1413,6 +1507,7 @@ impl WgpuRendererCore {
             bytemuck::bytes_of(&globals),
         );
         self.prepare_texture_bind_groups(scene);
+        self.prepare_custom_shaders(scene);
         self.ensure_depth_texture(size);
         let depth_view = &self
             .depth_texture
@@ -1557,6 +1652,26 @@ impl WgpuRendererCore {
                             &mut pass,
                         )?;
                     }
+                    PrimitiveBatch::Shaders(range) => {
+                        for index in range {
+                            let primitive = &scene.shaders[index];
+                            let pipeline = self
+                                .resources()
+                                .pipelines
+                                .custom_shaders
+                                .get(&primitive.shader.id());
+                            if let (Some(Some(pipeline)), Some(Some(instances))) =
+                                (pipeline, instance_bindings.custom_shaders.get(index))
+                            {
+                                self.draw_instances(
+                                    instances,
+                                    pipeline,
+                                    0..primitive.instance_count() as u32,
+                                    &mut pass,
+                                );
+                            }
+                        }
+                    }
                     // Surfaces are macOS-only for video playback and are not
                     // implemented by the WGPU renderer.
                     PrimitiveBatch::Surfaces(_surfaces) => {}
@@ -1648,6 +1763,21 @@ impl WgpuRendererCore {
                 instance_offset,
                 &scene.polychrome_sprites,
             )?,
+            custom_shaders: scene
+                .shaders
+                .iter()
+                .map(|primitive| {
+                    if self.uses_texture_instance_data {
+                        return Ok(None);
+                    }
+                    self.write_instance_binding(
+                        "custom_shader_bind_group",
+                        instance_offset,
+                        &primitive.instances[..],
+                    )
+                    .map(Some)
+                })
+                .collect::<Result<_>>()?,
         })
     }
 
@@ -2940,6 +3070,119 @@ mod tests {
         assert_pixel(&image, 24, 16, RED);
         assert_pixel(&image, 40, 16, BLUE);
         assert_pixel(&image, 56, 16, BLUE);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[repr(C)]
+    #[derive(Clone, Copy, Pod, Zeroable)]
+    struct OutlinedData {
+        fill: [f32; 4],
+        border: [f32; 4],
+        border_width: f32,
+        pad: [f32; 3],
+    }
+
+    #[cfg(target_os = "linux")]
+    const OUTLINED_SHADER: &str = r#"
+struct InstanceData {
+    fill: vec4<f32>,
+    border: vec4<f32>,
+    border_width: f32,
+}
+
+fn shade(input: ShaderInput, data: InstanceData) -> vec4<f32> {
+    let border = data.border_width * input.scale_factor;
+    let inside = all(input.position >= vec2<f32>(border))
+        && all(input.position < input.size - vec2<f32>(border));
+    return select(data.border, data.fill, inside);
+}
+"#;
+
+    #[cfg(target_os = "linux")]
+    fn scaled_bounds(x: f32, y: f32, width: f32, height: f32) -> Bounds<ScaledPixels> {
+        Bounds {
+            origin: Point {
+                x: x.into(),
+                y: y.into(),
+            },
+            size: Size {
+                width: width.into(),
+                height: height.into(),
+            },
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn headless_renderer_draws_custom_shaders() -> anyhow::Result<()> {
+        let shader = gpui::CustomShader::<OutlinedData>::new("outlined", OUTLINED_SHADER);
+        let data = OutlinedData {
+            fill: [1.0, 0.0, 0.0, 1.0],
+            border: [0.0, 0.0, 1.0, 1.0],
+            border_width: 2.0,
+            pad: [0.0; 3],
+        };
+        let mut scene = Scene::default();
+        // A quad painted first is covered by the shader instance above it.
+        scene.insert_primitive(solid_quad(0.0, 0.0, 64.0, 32.0, gpui::green()));
+        let primitive = gpui::PaintShader::new(
+            &shader,
+            [
+                (scaled_bounds(0.0, 0.0, 16.0, 16.0), data),
+                // Half of this instance lies outside the content mask.
+                (scaled_bounds(48.0, 0.0, 32.0, 16.0), data),
+            ],
+            ContentMask {
+                bounds: scaled_bounds(0.0, 0.0, 56.0, 32.0),
+            },
+            1.0,
+            1.0,
+        )
+        .expect("instances are visible");
+        assert_eq!(primitive.instance_count(), 2);
+        scene.insert_primitive(primitive);
+        scene.finish();
+
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let image = renderer.render_scene_to_image(&scene, device_size(64, 32))?;
+        // `gpui::green()` has 25% lightness.
+        const GREEN: [u8; 4] = [0, 128, 0, 255];
+        assert_pixel(&image, 0, 8, BLUE);
+        assert_pixel(&image, 1, 8, BLUE);
+        assert_pixel(&image, 8, 8, RED);
+        assert_pixel(&image, 15, 8, BLUE);
+        assert_pixel(&image, 8, 24, GREEN);
+        assert_pixel(&image, 49, 8, BLUE);
+        assert_pixel(&image, 52, 8, RED);
+        // Clipped by the content mask.
+        assert_pixel(&image, 60, 8, GREEN);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn headless_renderer_skips_custom_shaders_that_dont_compile() -> anyhow::Result<()> {
+        let shader = gpui::CustomShader::<[f32; 4]>::new("broken", "fn shade() {}");
+        let mut scene = Scene::default();
+        scene.insert_primitive(solid_quad(0.0, 0.0, 32.0, 32.0, gpui::red()));
+        scene.insert_primitive(
+            gpui::PaintShader::new(
+                &shader,
+                [(scaled_bounds(0.0, 0.0, 16.0, 16.0), [0.0; 4])],
+                ContentMask {
+                    bounds: scaled_bounds(0.0, 0.0, 32.0, 32.0),
+                },
+                1.0,
+                1.0,
+            )
+            .expect("the instance is visible"),
+        );
+        scene.finish();
+
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let image = renderer.render_scene_to_image(&scene, device_size(32, 32))?;
+        assert_pixel(&image, 8, 8, RED);
         Ok(())
     }
 

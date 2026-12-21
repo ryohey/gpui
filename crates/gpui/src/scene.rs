@@ -5,9 +5,9 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AtlasTextureId, AtlasTile, Background, Bounds, ContentMask, Corners, Edges, HitboxId, Hsla,
-    NativeViewId, Path, PathTiles, Pixels, Point, Radians, ScaledPixels, Size, TimedTransformation,
-    bounds_tree::BoundsTree,
+    AtlasTextureId, AtlasTile, Background, Bounds, ContentMask, Corners, Edges, ErasedCustomShader,
+    HitboxId, Hsla, NativeViewId, Path, PathTiles, Pixels, Point, Radians, ScaledPixels, Size,
+    TimedTransformation, bounds_tree::BoundsTree,
 };
 use smallvec::SmallVec;
 use std::{
@@ -62,6 +62,7 @@ pub struct Scene {
     pub monochrome_sprites: Vec<MonochromeSprite>,
     pub subpixel_sprites: Vec<SubpixelSprite>,
     pub polychrome_sprites: Vec<PolychromeSprite>,
+    pub shaders: Vec<PaintShader>,
     pub surfaces: Vec<PaintSurface>,
     pub native_views: Vec<PaintNativeView>,
     animations: Vec<SpriteAnimation>,
@@ -81,6 +82,7 @@ impl Scene {
         self.monochrome_sprites.clear();
         self.subpixel_sprites.clear();
         self.polychrome_sprites.clear();
+        self.shaders.clear();
         self.surfaces.clear();
         self.native_views.clear();
         self.animations.clear();
@@ -272,6 +274,10 @@ impl Scene {
             Primitive::PolychromeSprite(sprite) => self
                 .polychrome_sprites
                 .push(PolychromeSprite { order, ..sprite }),
+            Primitive::Shader(mut shader) => {
+                shader.order = order;
+                self.shaders.push(shader);
+            }
             Primitive::Surface(mut surface) => {
                 surface.order = order;
                 self.surfaces.push(surface);
@@ -319,6 +325,7 @@ impl Scene {
         sort_in_place(&mut self.polychrome_sprites, keys, |sprite| {
             (sprite.order, sprite.tile.texture_id.index)
         });
+        self.shaders.sort_by_key(|shader| shader.order);
         self.surfaces.sort_by_key(|surface| surface.order);
         self.native_views
             .sort_by_key(|native_view| native_view.order);
@@ -385,6 +392,8 @@ impl Scene {
             subpixel_sprites_iter: self.subpixel_sprites.iter().peekable(),
             polychrome_sprites_start: 0,
             polychrome_sprites_iter: self.polychrome_sprites.iter().peekable(),
+            shaders_start: 0,
+            shaders_iter: self.shaders.iter().peekable(),
             surfaces_start: 0,
             surfaces_iter: self.surfaces.iter().peekable(),
             native_views_start: 0,
@@ -461,6 +470,7 @@ pub(crate) enum PrimitiveKind {
     MonochromeSprite,
     SubpixelSprite,
     PolychromeSprite,
+    Shader,
     Surface,
     NativeView,
 }
@@ -498,6 +508,7 @@ pub enum Primitive {
     MonochromeSprite(MonochromeSprite),
     SubpixelSprite(SubpixelSprite),
     PolychromeSprite(PolychromeSprite),
+    Shader(PaintShader),
     Surface(PaintSurface),
     NativeView(PaintNativeView),
 }
@@ -513,6 +524,7 @@ impl Primitive {
             Primitive::MonochromeSprite(_) => PrimitiveKind::MonochromeSprite,
             Primitive::SubpixelSprite(_) => PrimitiveKind::SubpixelSprite,
             Primitive::PolychromeSprite(_) => PrimitiveKind::PolychromeSprite,
+            Primitive::Shader(_) => PrimitiveKind::Shader,
             Primitive::Surface(_) => PrimitiveKind::Surface,
             Primitive::NativeView(_) => PrimitiveKind::NativeView,
         }
@@ -527,6 +539,7 @@ impl Primitive {
             Primitive::MonochromeSprite(sprite) => &sprite.bounds,
             Primitive::SubpixelSprite(sprite) => &sprite.bounds,
             Primitive::PolychromeSprite(sprite) => &sprite.bounds,
+            Primitive::Shader(shader) => &shader.bounds,
             Primitive::Surface(surface) => &surface.bounds,
             Primitive::NativeView(native_view) => &native_view.bounds,
         }
@@ -555,6 +568,7 @@ impl Primitive {
             Primitive::MonochromeSprite(sprite) => &sprite.content_mask,
             Primitive::SubpixelSprite(sprite) => &sprite.content_mask,
             Primitive::PolychromeSprite(sprite) => &sprite.content_mask,
+            Primitive::Shader(shader) => &shader.content_mask,
             Primitive::Surface(surface) => &surface.content_mask,
             Primitive::NativeView(native_view) => &native_view.content_mask,
         }
@@ -583,6 +597,8 @@ struct BatchIterator<'a> {
     subpixel_sprites_iter: Peekable<slice::Iter<'a, SubpixelSprite>>,
     polychrome_sprites_start: usize,
     polychrome_sprites_iter: Peekable<slice::Iter<'a, PolychromeSprite>>,
+    shaders_start: usize,
+    shaders_iter: Peekable<slice::Iter<'a, PaintShader>>,
     surfaces_start: usize,
     surfaces_iter: Peekable<slice::Iter<'a, PaintSurface>>,
     native_views_start: usize,
@@ -618,6 +634,10 @@ impl<'a> Iterator for BatchIterator<'a> {
             (
                 self.polychrome_sprites_iter.peek().map(|s| s.order),
                 PrimitiveKind::PolychromeSprite,
+            ),
+            (
+                self.shaders_iter.peek().map(|s| s.order),
+                PrimitiveKind::Shader,
             ),
             (
                 self.surfaces_iter.peek().map(|s| s.order),
@@ -760,6 +780,20 @@ impl<'a> Iterator for BatchIterator<'a> {
                     range: sprites_start..sprites_end,
                 })
             }
+            PrimitiveKind::Shader => {
+                let shaders_start = self.shaders_start;
+                let mut shaders_end = shaders_start + 1;
+                self.shaders_iter.next();
+                while self
+                    .shaders_iter
+                    .next_if(|shader| (shader.order, batch_kind) < max_order_and_kind)
+                    .is_some()
+                {
+                    shaders_end += 1;
+                }
+                self.shaders_start = shaders_end;
+                Some(PrimitiveBatch::Shaders(shaders_start..shaders_end))
+            }
             PrimitiveKind::Surface => {
                 let surfaces_start = self.surfaces_start;
                 let mut surfaces_end = surfaces_start + 1;
@@ -821,6 +855,8 @@ pub enum PrimitiveBatch {
         texture_id: AtlasTextureId,
         range: Range<usize>,
     },
+    /// Custom shader primitives, each drawn with its own shader.
+    Shaders(Range<usize>),
     Surfaces(Range<usize>),
     NativeViews(Range<usize>),
 }
@@ -854,6 +890,7 @@ impl PrimitiveBatch {
                     texture_id.index
                 )
             }
+            Self::Shaders(range) => format!("custom shaders ({})", range.len()),
             Self::Surfaces(range) => format!("surfaces ({})", range.len()),
             Self::NativeViews(range) => format!("native views ({})", range.len()),
         }
@@ -1161,6 +1198,36 @@ pub struct PolychromeSprite {
 impl From<PolychromeSprite> for Primitive {
     fn from(sprite: PolychromeSprite) -> Self {
         Primitive::PolychromeSprite(sprite)
+    }
+}
+
+/// Instances of a [`crate::CustomShader`] painted by one
+/// [`crate::Window::paint_shader`] call.
+#[derive(Clone, Debug)]
+pub struct PaintShader {
+    /// The primitive's position among the scene's other primitives.
+    pub order: DrawOrder,
+    /// The union of the instances' bounds.
+    pub bounds: Bounds<ScaledPixels>,
+    /// The content mask the instances were painted with.
+    pub content_mask: ContentMask<ScaledPixels>,
+    /// The shader that draws the instances.
+    pub shader: ErasedCustomShader,
+    /// The instances as the shader reads them: per instance, the header GPUI
+    /// writes and the instance data, `shader.instance_stride()` bytes in all.
+    pub instances: std::sync::Arc<[u8]>,
+}
+
+impl PaintShader {
+    /// How many instances the primitive draws.
+    pub fn instance_count(&self) -> usize {
+        self.instances.len() / self.shader.instance_stride()
+    }
+}
+
+impl From<PaintShader> for Primitive {
+    fn from(shader: PaintShader) -> Self {
+        Primitive::Shader(shader)
     }
 }
 
