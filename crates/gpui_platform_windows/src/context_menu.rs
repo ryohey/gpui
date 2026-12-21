@@ -24,6 +24,7 @@ pub(crate) unsafe fn track(
     scale_factor: f32,
     items: &[PlatformContextMenuItem],
 ) -> Option<usize> {
+    // SAFETY: The caller keeps `hwnd` alive; the menu is ours and destroyed here.
     unsafe {
         let menu = build_menu(items).log_err()?;
         let mut point = POINT {
@@ -48,7 +49,8 @@ pub(crate) unsafe fn track(
     }
 }
 
-unsafe fn build_menu(items: &[PlatformContextMenuItem]) -> Result<HMENU> {
+fn build_menu(items: &[PlatformContextMenuItem]) -> Result<HMENU> {
+    // SAFETY: Creates and fills a menu that only this function and its caller hold.
     unsafe {
         let menu = CreatePopupMenu()?;
         for item in items {
@@ -61,7 +63,9 @@ unsafe fn build_menu(items: &[PlatformContextMenuItem]) -> Result<HMENU> {
     }
 }
 
-unsafe fn append_item(menu: HMENU, item: &PlatformContextMenuItem) -> Result<()> {
+fn append_item(menu: HMENU, item: &PlatformContextMenuItem) -> Result<()> {
+    // SAFETY: `menu` is a live menu built by `build_menu`; the item text is copied by
+    // AppendMenuW before it returns.
     unsafe {
         match item {
             PlatformContextMenuItem::Separator => AppendMenuW(menu, MF_SEPARATOR, 0, None),

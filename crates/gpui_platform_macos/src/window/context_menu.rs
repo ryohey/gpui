@@ -31,6 +31,8 @@ pub(super) unsafe fn pop_up(
     items: &[PlatformContextMenuItem],
     marker: MainThreadMarker,
 ) -> Option<usize> {
+    // SAFETY: The caller keeps `view` alive; the target is retained until the menu, which
+    // holds it only weakly, has finished tracking.
     unsafe {
         let target: Retained<AnyObject> = msg_send![target_class(), new];
         set_chosen(&target, NO_ID);
@@ -54,27 +56,27 @@ pub(super) unsafe fn pop_up(
     }
 }
 
-unsafe fn build_menu(
+fn build_menu(
     items: &[PlatformContextMenuItem],
     target: &AnyObject,
     marker: MainThreadMarker,
 ) -> Retained<NSMenu> {
-    unsafe {
-        let menu = NSMenu::new(marker);
-        // Items are enabled as `disabled` says, not by responder-chain validation.
-        menu.setAutoenablesItems(false);
-        for item in items {
-            menu.addItem(&build_item(item, target, marker));
-        }
-        menu
+    let menu = NSMenu::new(marker);
+    // Items are enabled as `disabled` says, not by responder-chain validation.
+    menu.setAutoenablesItems(false);
+    for item in items {
+        menu.addItem(&build_item(item, target, marker));
     }
+    menu
 }
 
-unsafe fn build_item(
+fn build_item(
     item: &PlatformContextMenuItem,
     target: &AnyObject,
     marker: MainThreadMarker,
 ) -> Retained<NSMenuItem> {
+    // SAFETY: On the main thread (`marker`); `target` outlives the menu, which is only
+    // tracked inside `pop_up`, and the selector is implemented by its class.
     unsafe {
         match item {
             PlatformContextMenuItem::Separator => NSMenuItem::separatorItem(marker),
