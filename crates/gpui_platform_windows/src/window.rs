@@ -701,6 +701,31 @@ impl PlatformWindow for WindowsWindow {
         self.state.scale_factor.get()
     }
 
+    fn show_context_menu(
+        &self,
+        position: Point<Pixels>,
+        items: Vec<PlatformContextMenuItem>,
+    ) -> Option<Receiver<Option<usize>>> {
+        let (done_tx, done_rx) = oneshot::channel();
+        let this = self.inner.clone();
+        let scale_factor = self.scale_factor();
+        // TrackPopupMenuEx pumps messages until the menu closes, so open it after the
+        // event that asked for it, when the app is no longer borrowed.
+        self.inner
+            .executor
+            .spawn(async move {
+                let chosen = if this.destroyed.get() {
+                    None
+                } else {
+                    // SAFETY: The window has not been destroyed.
+                    unsafe { crate::context_menu::track(this.hwnd, position, scale_factor, &items) }
+                };
+                let _ = done_tx.send(chosen);
+            })
+            .detach();
+        Some(done_rx)
+    }
+
     fn appearance(&self) -> WindowAppearance {
         self.state.appearance.get()
     }

@@ -14,18 +14,18 @@ use crate::{
     Edges, Effect, Entity, EntityId, EventEmitter, FileDropEvent, FontId, Global, GlobalElementId,
     GlyphId, GpuSpecs, Hsla, ImageId, InputHandler, InputPreference, IsZero, KeyBinding,
     KeyContext, KeyDownEvent, KeyEvent, Keystroke, KeystrokeEvent, LayoutId, LineLayoutIndex,
-    Modifiers, ModifiersChangedEvent, MonochromeSprite, MouseButton, MouseEvent, MouseMoveEvent,
-    MouseUpEvent, PaintedPath, Path, PathHash, Pixels, PlatformAtlas, PlatformDisplay,
-    PlatformInput, PlatformInputHandler, PlatformWindow, Point, PolychromeSprite, Priority,
-    PromptButton, PromptLevel, Quad, Render, RenderGlyphParams, RenderImage, RenderImageParams,
-    RenderSvgParams, Replay, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X,
-    SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, Shadow, SharedString, Size, SpriteAnimation,
-    SpriteAnimationId, StrikethroughStyle, Style, SubpixelSprite, Subscription, SystemWindowTab,
-    SystemWindowTabController, TabStopMap, Task, TextInputConfiguration, TextInputStateChange,
-    TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState, TransformationMatrix,
-    Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
-    WindowControls, WindowDecorations, WindowInsets, WindowOptions, WindowParams, WindowTextSystem,
-    WindowVisibility, point, prelude::*, px, rems, size, transparent_black,
+    MenuItem, Modifiers, ModifiersChangedEvent, MonochromeSprite, MouseButton, MouseEvent,
+    MouseMoveEvent, MouseUpEvent, PaintedPath, Path, PathHash, Pixels, PlatformAtlas,
+    PlatformContextMenuItem, PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow,
+    Point, PolychromeSprite, Priority, PromptButton, PromptLevel, Quad, Render, RenderGlyphParams,
+    RenderImage, RenderImageParams, RenderSvgParams, Replay, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR,
+    SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, Shadow, SharedString, Size,
+    SpriteAnimation, SpriteAnimationId, StrikethroughStyle, Style, SubpixelSprite, Subscription,
+    SystemWindowTab, SystemWindowTabController, TabStopMap, Task, TextInputConfiguration,
+    TextInputStateChange, TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState,
+    TransformationMatrix, Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance,
+    WindowBounds, WindowControls, WindowDecorations, WindowInsets, WindowOptions, WindowParams,
+    WindowTextSystem, WindowVisibility, point, prelude::*, px, rems, size, transparent_black,
 };
 
 use crate::gestures::{GestureTuning, RecognizedTouchGesture, TouchGestureRecognizer};
@@ -7781,6 +7781,77 @@ impl Window {
         let handle = (prompt_builder)(level, message, detail, answers, handle, self, cx);
         self.prompt = Some(handle);
         receiver
+    }
+
+    /// Shows a native context menu at `position`, in window coordinates. Choosing an item
+    /// dispatches its action to the focused element, as a key binding would; the items show
+    /// the bindings of their actions in the focused element's context.
+    ///
+    /// Returns `false` when the platform has no native context menu (Linux, the web): the
+    /// caller then draws its own menu. [`MenuItem::SystemMenu`] items are left out.
+    pub fn show_context_menu(
+        &mut self,
+        position: Point<Pixels>,
+        items: Vec<MenuItem>,
+        cx: &mut App,
+    ) -> bool {
+        let mut actions = Vec::new();
+        let items = self.platform_context_menu_items(items, &mut actions);
+        let Some(receiver) = self.platform_window.show_context_menu(position, items) else {
+            return false;
+        };
+        self.spawn(cx, async move |cx| {
+            if let Ok(Some(id)) = receiver.await
+                && let Some(action) = actions.into_iter().nth(id)
+            {
+                cx.update(|window, cx| window.dispatch_action(action, cx))
+                    .ok();
+            }
+        })
+        .detach();
+        true
+    }
+
+    fn platform_context_menu_items(
+        &self,
+        items: Vec<MenuItem>,
+        actions: &mut Vec<Box<dyn Action>>,
+    ) -> Vec<PlatformContextMenuItem> {
+        items
+            .into_iter()
+            .filter_map(|item| match item {
+                MenuItem::Separator => Some(PlatformContextMenuItem::Separator),
+                MenuItem::Action {
+                    name,
+                    action,
+                    checked,
+                    disabled,
+                    ..
+                } => {
+                    let keystroke = self
+                        .highest_precedence_binding_for_action(action.as_ref())
+                        .and_then(|binding| match binding.keystrokes() {
+                            [keystroke] => Some(keystroke.clone()),
+                            _ => None,
+                        });
+                    let id = actions.len();
+                    actions.push(action);
+                    Some(PlatformContextMenuItem::Item {
+                        id,
+                        label: name,
+                        keystroke,
+                        checked,
+                        disabled,
+                    })
+                }
+                MenuItem::Submenu(menu) => Some(PlatformContextMenuItem::Submenu {
+                    label: menu.name,
+                    items: self.platform_context_menu_items(menu.items, actions),
+                    disabled: menu.disabled,
+                }),
+                MenuItem::SystemMenu(_) => None,
+            })
+            .collect()
     }
 
     /// Returns whether a prompt rendered by GPUI is currently active in this window.

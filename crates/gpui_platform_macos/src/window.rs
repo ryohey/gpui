@@ -11,9 +11,9 @@ use gpui::{
     AnyWindowHandle, BackgroundExecutor, Bounds, Capslock, CursorStyle, ExternalDragPayload,
     ExternalPaths, FileDropEvent, ForegroundExecutor, FrameRequestSource, KeyDownEvent,
     KeybindingKeystroke, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, PlatformAtlas, PlatformDisplay, PlatformFrameSignal,
-    PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton, PromptLevel,
-    RequestFrameOptions, SharedString, Size, SystemWindowTab, WindowAppearance,
+    MouseMoveEvent, MouseUpEvent, Pixels, PlatformAtlas, PlatformContextMenuItem, PlatformDisplay,
+    PlatformFrameSignal, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton,
+    PromptLevel, RequestFrameOptions, SharedString, Size, SystemWindowTab, WindowAppearance,
     WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowKind, WindowParams,
     WindowVisibility, point, px, size,
 };
@@ -74,6 +74,7 @@ use std::{
     time::Duration,
 };
 
+mod context_menu;
 mod native_views;
 
 const WINDOW_STATE_IVAR: &CStr = c"windowState";
@@ -2058,6 +2059,33 @@ impl PlatformWindow for MacWindow {
                 unsafe { crate::quick_look::show(view.as_ref(), &url, dismiss_keystrokes) }
             });
         });
+    }
+
+    fn show_context_menu(
+        &self,
+        position: Point<Pixels>,
+        items: Vec<PlatformContextMenuItem>,
+    ) -> Option<oneshot::Receiver<Option<usize>>> {
+        let (done_tx, done_rx) = oneshot::channel();
+        let lock = self.0.lock();
+        let view = lock.native_view.as_ptr();
+        let closed = lock.closed.clone();
+        let executor = lock.foreground_executor.clone();
+        let marker = self.1;
+        // NSMenu tracks the menu in a nested run loop, so open it after the event that
+        // asked for it, when the app is no longer borrowed.
+        executor
+            .spawn(async move {
+                let chosen = if closed.load(Ordering::Acquire) {
+                    None
+                } else {
+                    // SAFETY: The window is open, so its view is alive.
+                    unsafe { context_menu::pop_up(view, position, &items, marker) }
+                };
+                let _ = done_tx.send(chosen);
+            })
+            .detach();
+        Some(done_rx)
     }
 
     fn show_character_palette(&self) {

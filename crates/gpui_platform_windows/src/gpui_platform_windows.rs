@@ -1,6 +1,7 @@
 #![cfg(target_os = "windows")]
 
 mod clipboard;
+mod context_menu;
 mod destination_list;
 mod dialog;
 mod direct_manipulation;
