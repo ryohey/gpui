@@ -42,6 +42,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Added
 
+- gpui: Add `Window::show_context_menu` to show `MenuItem`s in the platform's context menu (an `NSMenu` on macOS, a Win32 popup menu on Windows) and dispatch the chosen action to the focused element. Linux and the web have no native context menu: it returns `false` there, and the caller draws its own.
 - gpui: Add `CustomShader` and `Window::paint_shader` to draw instanced rectangles with a WGSL fragment function. wgpu (Linux, WebGPU) compiles the WGSL directly; Metal and Direct3D 11 translate it with Naga. Adapters without storage buffers (WebGL) skip custom shaders.
 
 ### Changed

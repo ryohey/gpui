@@ -1,4 +1,5 @@
 mod app_menu;
+mod context_menu;
 mod keyboard;
 mod keystroke;
 mod platform_info;
@@ -83,6 +84,7 @@ use strum::EnumIter;
 use uuid::Uuid;
 
 pub use app_menu::*;
+pub use context_menu::*;
 pub use keyboard::*;
 pub use keystroke::*;
 
@@ -1469,6 +1471,20 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     }
     fn request_decorations(&self, _decorations: WindowDecorations) {}
     fn show_window_menu(&self, _position: Point<Pixels>) {}
+
+    /// Shows a native context menu at `position`, in window coordinates, and sends the `id`
+    /// of the chosen item, or `None` when the menu is dismissed.
+    ///
+    /// Returns `None` when the platform has no native context menu, so the caller can draw
+    /// one itself. The menu opens after the current event has been handled: platforms that
+    /// track the menu modally must not do so while the app is being updated.
+    fn show_context_menu(
+        &self,
+        _position: Point<Pixels>,
+        _items: Vec<PlatformContextMenuItem>,
+    ) -> Option<oneshot::Receiver<Option<usize>>> {
+        None
+    }
     fn start_window_move(&self) {}
     fn can_start_external_drag(&self) -> bool {
         false
