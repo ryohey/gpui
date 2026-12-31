@@ -3,6 +3,7 @@ use core_foundation::{
     array::{CFArray, CFArrayRef},
     attributed_string::CFMutableAttributedString,
     base::{CFRange, CFType, TCFType},
+    error::{CFError, CFErrorRef},
     number::CFNumber,
     string::CFString,
 };
@@ -10,6 +11,7 @@ use core_graphics::{
     base::{CGFloat, CGGlyph, kCGImageAlphaPremultipliedLast},
     color_space::CGColorSpace,
     context::{CGContext, CGTextDrawingMode},
+    font::CGFont,
     geometry::CGPoint,
 };
 use core_text::{
@@ -31,6 +33,7 @@ use font_kit::{
     source::SystemSource,
     sources::mem::MemSource,
 };
+use foreign_types::ForeignType as _;
 use gpui::{
     Bounds, DevicePixels, Font, FontFallbacks, FontFeatures, FontId, FontMetrics, FontRun,
     FontStyle, FontWeight, GlyphId, LineLayout, Pixels, PlatformTextSystem, RenderGlyphParams,
@@ -46,7 +49,7 @@ use pathfinder_geometry::{
     vector::Vector2F,
 };
 use smallvec::SmallVec;
-use std::{borrow::Cow, char, convert::TryFrom, ptr::NonNull, sync::Arc};
+use std::{borrow::Cow, char, convert::TryFrom, ffi::c_void, ptr::NonNull, sync::Arc};
 
 #[cfg(target_os = "macos")]
 use {
@@ -276,6 +279,30 @@ fn font_smoothing_allowed_by_user() -> bool {
     })
 }
 
+/// Makes a font known to Core Text in this process. Fallbacks are looked up there by
+/// family name, so without this an added font could only be a primary font.
+fn register_font(font: &CGFont) {
+    #[link(name = "CoreText", kind = "framework")]
+    unsafe extern "C" {
+        fn CTFontManagerRegisterGraphicsFont(font: *const c_void, error: *mut CFErrorRef) -> bool;
+    }
+
+    let mut error: CFErrorRef = std::ptr::null_mut();
+    // SAFETY: `font` is a live CGFont, and a returned error follows the create rule.
+    let error = unsafe {
+        if CTFontManagerRegisterGraphicsFont(font.as_ptr().cast(), &mut error) || error.is_null() {
+            return;
+        }
+        CFError::wrap_under_create_rule(error)
+    };
+    // Expected for a font that is registered already, which is found all the same.
+    log::debug!(
+        "could not register the font {}: {}",
+        font.postscript_name(),
+        error.description()
+    );
+}
+
 impl AppleTextSystemState {
     fn add_fonts(&mut self, fonts: Vec<Cow<'static, [u8]>>) -> Result<()> {
         let fonts = fonts
@@ -293,6 +320,9 @@ impl AppleTextSystemState {
                 Cow::Owned(bytes) => Ok(Handle::from_memory(Arc::new(bytes), 0)),
             })
             .collect::<Result<Vec<_>>>()?;
+        for handle in &fonts {
+            register_font(&handle.load()?.native_font().copy_to_CGFont());
+        }
         self.memory_source.add_fonts(fonts.into_iter())?;
         Ok(())
     }
@@ -895,6 +925,41 @@ mod tests {
         let state = fonts.0.read();
         assert!(!state.is_emoji(monochrome_id));
         assert!(state.is_emoji(color_id));
+    }
+
+    #[test]
+    fn an_added_font_is_used_as_a_fallback() {
+        let fonts = AppleTextSystem::new();
+        fonts
+            .add_fonts(vec![
+                include_bytes!("../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf")
+                    .as_slice()
+                    .into(),
+                include_bytes!("../../../assets/fonts/lilex/Lilex-Regular.ttf")
+                    .as_slice()
+                    .into(),
+            ])
+            .unwrap();
+        let mut font = font("IBM Plex Sans");
+        font.fallbacks = Some(FontFallbacks(Arc::new(vec!["Lilex".into()])));
+        let font_id = fonts.font_id(&font).unwrap();
+        // Lilex has this private-use character and IBM Plex Sans does not.
+        let text = "a\u{e0b0}";
+        let layout = fonts.layout_line(
+            text,
+            px(16.),
+            &[FontRun {
+                font_id,
+                len: text.len(),
+            }],
+        );
+        let state = fonts.0.read();
+        let families = layout
+            .runs
+            .iter()
+            .map(|run| state.fonts[run.font_id.0].family_name())
+            .collect::<Vec<_>>();
+        assert_eq!(families, ["IBM Plex Sans", "Lilex"]);
     }
 
     #[test]

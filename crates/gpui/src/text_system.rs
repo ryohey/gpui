@@ -234,6 +234,7 @@ impl Drop for MissingGlyphReceiver {
 pub struct TextSystem {
     platform_text_system: Arc<dyn PlatformTextSystem>,
     font_ids_by_font: RwLock<FxHashMap<Font, CachedFont>>,
+    default_font_fallbacks: RwLock<Option<FontFallbacks>>,
     font_metrics: RwLock<FxHashMap<FontId, FontMetrics>>,
     raster_bounds: RwLock<FxHashMap<RenderGlyphParams, Bounds<DevicePixels>>>,
     wrapper_pool: Mutex<FxHashMap<FontIdWithSize, Vec<CharWidthCache>>>,
@@ -260,6 +261,7 @@ impl TextSystem {
             font_metrics: RwLock::default(),
             raster_bounds: RwLock::default(),
             font_ids_by_font: RwLock::default(),
+            default_font_fallbacks: RwLock::default(),
             wrapper_pool: Mutex::default(),
             fallback_font_stack: smallvec![
                 // TODO: Remove this when Linux have implemented setting fallbacks.
@@ -303,10 +305,36 @@ impl TextSystem {
     /// Layouts already in progress may complete against the previous font set.
     pub fn add_fonts(&self, fonts: Vec<Cow<'static, [u8]>>) -> Result<()> {
         self.platform_text_system.add_fonts(fonts)?;
+        self.invalidate_fonts();
+        Ok(())
+    }
+
+    /// Sets the fallbacks of every [`Font`] that names none of its own.
+    ///
+    /// Text that sets only a font family gets these too, such as the text of tooltips,
+    /// drag previews and components from other crates. Cached font resolution and line
+    /// layouts are invalidated, as in [`Self::add_fonts`].
+    pub fn set_default_font_fallbacks(&self, fallbacks: Option<FontFallbacks>) {
+        *self.default_font_fallbacks.write() = fallbacks;
+        self.invalidate_fonts();
+    }
+
+    fn invalidate_fonts(&self) {
         self.font_ids_by_font.write().clear();
         self.missing_glyph_reporter.reset();
         self.font_generation.fetch_add(1, Ordering::Release);
-        Ok(())
+    }
+
+    fn platform_font_id(&self, font: &Font) -> Result<FontId> {
+        if font.fallbacks.is_none()
+            && let Some(fallbacks) = self.default_font_fallbacks.read().clone()
+        {
+            return self.platform_text_system.font_id(&Font {
+                fallbacks: Some(fallbacks),
+                ..font.clone()
+            });
+        }
+        self.platform_text_system.font_id(font)
     }
 
     /// Takes the receiver for missing-glyph reports.
@@ -589,7 +617,7 @@ impl TextSystem {
                 let cached = if let Some(cached) = font_ids.get(candidate) {
                     cached.clone()
                 } else {
-                    let cached = match self.platform_text_system.font_id(candidate) {
+                    let cached = match self.platform_font_id(candidate) {
                         Ok(font_id) => CachedFont::Direct(font_id),
                         Err(error) => CachedFont::Missing(Arc::new(error)),
                     };
@@ -1438,12 +1466,35 @@ pub(crate) mod font_resolution_tests {
         assert_eq!(text_system.resolve_font(&requested), FontId(42));
     }
 
+    #[test]
+    fn default_font_fallbacks_apply_to_fonts_that_name_none() {
+        let platform = Arc::new(CountingTextSystem::new(3));
+        let text_system = TextSystem::new(platform.clone());
+        let requested = |font: &Font| {
+            text_system.resolve_font(font);
+            platform.requested_fallbacks.lock().clone()
+        };
+        let plain = font("Test Sans");
+        let own = FontFallbacks::from_fonts(vec!["Own".into()]);
+        let with_own = Font {
+            fallbacks: Some(own.clone()),
+            ..plain.clone()
+        };
+        let default = FontFallbacks::from_fonts(vec!["Default".into()]);
+
+        assert_eq!(requested(&plain), None);
+        text_system.set_default_font_fallbacks(Some(default.clone()));
+        assert_eq!(requested(&plain), Some(default));
+        assert_eq!(requested(&with_own), Some(own));
+    }
+
     pub(crate) struct CountingTextSystem {
         pub(crate) font_id_calls: AtomicUsize,
         pub(crate) font_metrics_calls: AtomicUsize,
         pub(crate) raster_bounds_calls: AtomicUsize,
         pub(crate) rasterize_calls: AtomicUsize,
         returned_font_id: AtomicUsize,
+        requested_fallbacks: Mutex<Option<FontFallbacks>>,
     }
 
     impl CountingTextSystem {
@@ -1454,6 +1505,7 @@ pub(crate) mod font_resolution_tests {
                 raster_bounds_calls: AtomicUsize::new(0),
                 rasterize_calls: AtomicUsize::new(0),
                 returned_font_id: AtomicUsize::new(initial_font_id),
+                requested_fallbacks: Mutex::default(),
             }
         }
     }
@@ -1466,8 +1518,9 @@ pub(crate) mod font_resolution_tests {
         fn all_font_names(&self) -> Vec<String> {
             Vec::new()
         }
-        fn font_id(&self, _descriptor: &Font) -> Result<FontId> {
+        fn font_id(&self, descriptor: &Font) -> Result<FontId> {
             self.font_id_calls.fetch_add(1, Ordering::SeqCst);
+            *self.requested_fallbacks.lock() = descriptor.fallbacks.clone();
             Ok(FontId(self.returned_font_id.load(Ordering::SeqCst)))
         }
         fn font_metrics(&self, font_id: FontId) -> FontMetrics {
